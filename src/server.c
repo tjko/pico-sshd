@@ -42,6 +42,11 @@ extern char *sha512_crypt (const char *key, const char *salt);
 #define SSH_DEFAULT_PORT 22
 #define SSH_SERVER_MAX_CONN 1
 #define SSH_CLIENT_POLL_TIME 1
+/* After the client's EOF, polls (500 ms each) with no input left and no new output before
+   the session is closed. */
+#ifndef SSH_EOF_IDLE_POLLS
+#define SSH_EOF_IDLE_POLLS 2
+#endif
 
 #define LOG_MAX_MSG_LEN 256
 
@@ -291,18 +296,21 @@ static err_t ssh_process_input(ssh_server_t *st)
 			LOG_MSG(LOG_INFO, "SSH connection re-keying");
 			return ERR_OK;
 		}
+		else if (rc == WS_EOF) {
+			/* No more input from the client. Not an error: what it sent before is still
+			   to be read, and the application may still be answering it. ssh_server_poll()
+			   ends the session once both are done. */
+			LOG_MSG(LOG_DEBUG, "SSH client sent EOF on channel %u", channel_id);
+		}
+		else if (rc == WS_EXTDATA) {
+			/* Extended (stderr) data from the client: nothing reads it, so discard it. */
+			uint8_t tmp[64];
+			while (wolfSSH_ChannelIdReadExt(st->ssh, channel_id, tmp, sizeof(tmp)) > 0)
+				;
+		}
 		else if (rc != WS_WANT_READ && rc != WS_WANT_WRITE) {
 			LOG_MSG(LOG_NOTICE, "SSH unkown error: %d", rc);
 			return ssh_close_client_connection(st);
-		}
-	}
-	else  {
-		WOLFSSH_CHANNEL *cur = wolfSSH_ChannelFind(st->ssh, channel_id,	WS_CHANNEL_ID_SELF);
-		if (cur) {
-			if (wolfSSH_ChannelGetEof(cur)) {
-				LOG_MSG(LOG_NOTICE, "SSH client closed connection");
-				return ssh_close_client_connection(st);
-			}
 		}
 	}
 
@@ -311,6 +319,7 @@ static err_t ssh_process_input(ssh_server_t *st)
 	   more (no new data, no WS_CHAN_RXD) until it is read. The poll callback brings us
 	   back here once the application has made room in rb_in. */
 	if (ssh_drain_channel(st, 0) > 0) {
+		st->eof_idle_polls = 0;
 		if (st->cstate == CS_CONNECT && chars_available_callback) {
 			chars_available_callback(chars_available_param);
 		}
@@ -421,8 +430,25 @@ static int ssh_server_flush_buffer(ssh_server_t *st)
 			break;
 		}
 	}
+	if (wcount > 0)
+		st->eof_idle_polls = 0;
 
 	return wcount;
+}
+
+
+/* After the client's EOF on the session channel: true when there is nothing left to do,
+   meaning the application has read all input (ssh_process_input() has just moved everything
+   wolfSSH held into rb_in, so an empty rb_in means none is left) and all output has been
+   handed to TCP. */
+static bool ssh_eof_done(ssh_server_t *st)
+{
+	WOLFSSH_CHANNEL *ch = wolfSSH_ChannelFind(st->ssh, 0, WS_CHANNEL_ID_SELF);
+
+	if (!ch || !wolfSSH_ChannelGetEof(ch))
+		return false;
+	return ssh_ringbuffer_used(&st->rb_in) == 0 && ssh_ringbuffer_used(&st->rb_out) == 0 &&
+		!wolfSSH_OutputPending(st->ssh);
 }
 
 
@@ -456,8 +482,20 @@ static err_t ssh_server_poll(void *arg, struct tcp_pcb *pcb)
 	else if (st->cstate == CS_CONNECT) {
 		if (ssh_process_input(st) == ERR_ABRT)
 			return ERR_ABRT;
-		if (st->client == pcb)
-			ssh_server_flush_buffer(st);
+		if (st->client != pcb)
+			return ERR_OK;
+		ssh_server_flush_buffer(st);
+
+		/* The client has sent EOF (e.g. `echo cmd | ssh host`): end the session once the
+		   input is consumed and the output sent, and no new output has appeared for
+		   SSH_EOF_IDLE_POLLS polls, which gives the application time to answer the last
+		   input it read. */
+		if (!ssh_eof_done(st)) {
+			st->eof_idle_polls = 0;
+		} else if (++st->eof_idle_polls >= SSH_EOF_IDLE_POLLS) {
+			LOG_MSG(LOG_NOTICE, "SSH client sent EOF and the session is idle: closing");
+			return (ssh_close_client_connection(st) == ERR_ABRT ? ERR_ABRT : ERR_OK);
+		}
 	}
 
 	return ERR_OK;
@@ -521,6 +559,7 @@ static err_t ssh_server_accept(void *arg, struct tcp_pcb *pcb, err_t err)
 	st->ssh = ssh;
 	st->client = pcb;
 	st->auth_tries = 0;
+	st->eof_idle_polls = 0;
 	st->login[0] = 0;
 	st->cstate = CS_ACCEPT;
 	tcp_arg(pcb, st);
