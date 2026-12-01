@@ -38,6 +38,12 @@ extern "C"
 #define MAX_LOGIN_LENGTH 32
 #define MAX_SERVER_PKEYS 3
 
+/* Connections refused because the server is busy that are kept open at once to send them an
+   SSH "too many connections" message; more are reset. */
+#ifndef SSH_BUSY_MAX_PENDING
+#define SSH_BUSY_MAX_PENDING 2
+#endif
+
 
 /* Client connection state */
 typedef enum ssh_connection_state {
@@ -67,6 +73,7 @@ typedef struct ssh_server_t {
 	char login[MAX_LOGIN_LENGTH + 1];  /* Currently logged in user */
 	uint8_t auth_tries;                /* Count of failed authentication attempts */
 	uint8_t eof_idle_polls;            /* Idle polls since the client's EOF */
+	struct tcp_pcb *busy[SSH_BUSY_MAX_PENDING]; /* Refused connections being told so */
 
 	/* Configuration options... set before calling ssh_server_start() */
 	uint16_t port;             /* Listen port (default tcp/22) */

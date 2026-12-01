@@ -50,6 +50,13 @@ extern char *sha512_crypt (const char *key, const char *salt);
 #if SSH_EOF_IDLE_POLLS < 1 || SSH_EOF_IDLE_POLLS > 255
 #error "SSH_EOF_IDLE_POLLS must be 1 .. 255"
 #endif
+/* Refused (busy) connections are closed after this many coarse TCP ticks (500 ms each) if the
+   client hasn't hung up after reading the message. */
+#define SSH_BUSY_POLL_TIME 4
+#define SSH_PROTO_ID_STR "SSH-2.0-picoSSH wolfSSHv" LIBWOLFSSH_VERSION_STRING "\r\n"
+#define SSH_MSG_DISCONNECT_ID 1                   /* RFC 4253 section 11.1 */
+#define SSH_DISCONNECT_TOO_MANY_CONNECTIONS 4
+#define SSH_BUSY_DESCRIPTION "Too many connections, try again later"
 
 #define LOG_MAX_MSG_LEN 256
 
@@ -558,6 +565,116 @@ static void ssh_server_err(void *arg, err_t err)
 }
 
 
+/* Refusing a connection while the server is busy: instead of a bare TCP reset, send our
+   version string and an unencrypted SSH_MSG_DISCONNECT ("too many connections"), which SSH
+   clients show to the user, then close once the client hangs up. This runs in the accept
+   callback, and anyone who can reach the port can trigger it, so it uses no heap and keeps at
+   most SSH_BUSY_MAX_PENDING such connections open. */
+
+static void put_u32be(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+}
+
+/* Build an SSH binary packet as sent before key exchange (RFC 4253 section 6: no MAC, block
+   size 8) carrying SSH_MSG_DISCONNECT. Returns its length, or 0 if buf is too small. */
+static size_t build_disconnect_packet(uint8_t *buf, size_t size, uint32_t reason,
+				const char *desc)
+{
+	size_t dlen = strlen(desc);
+	size_t payload = 1 + 4 + 4 + dlen + 4;   /* msg, reason, description, language */
+	size_t pad = 8 - ((4 + 1 + payload) % 8);
+	size_t plen;
+	uint8_t *p = buf;
+
+	if (pad < 4)
+		pad += 8;
+	plen = 1 + payload + pad;                 /* padding_length, payload, padding */
+	if (4 + plen > size)
+		return 0;
+	put_u32be(p, (uint32_t)plen); p += 4;
+	*p++ = (uint8_t)pad;
+	*p++ = SSH_MSG_DISCONNECT_ID;
+	put_u32be(p, reason); p += 4;
+	put_u32be(p, (uint32_t)dlen); p += 4;
+	memcpy(p, desc, dlen); p += dlen;
+	put_u32be(p, 0); p += 4;                  /* language tag: empty */
+	memset(p, 0, pad); p += pad;
+	return (size_t)(p - buf);
+}
+
+/* The callbacks' arg is the refused connection's slot in ssh_server_t.busy[]. */
+static err_t busy_close(struct tcp_pcb **slot, struct tcp_pcb *pcb)
+{
+	*slot = NULL;
+	tcp_arg(pcb, NULL);
+	tcp_recv(pcb, NULL);
+	tcp_err(pcb, NULL);
+	tcp_poll(pcb, NULL, 0);
+	if (tcp_close(pcb) != ERR_OK) {
+		tcp_abort(pcb);
+		return ERR_ABRT;
+	}
+	return ERR_OK;
+}
+
+static err_t busy_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+{
+	(void)err;
+	if (!p)		/* the client hung up after reading the message */
+		return busy_close((struct tcp_pcb **)arg, pcb);
+	/* Discard the client's version string and KEXINIT: closing with unread data would
+	   make lwIP send a reset, which can destroy the message before the client reads it. */
+	tcp_recved(pcb, p->tot_len);
+	pbuf_free(p);
+	return ERR_OK;
+}
+
+static err_t busy_poll(void *arg, struct tcp_pcb *pcb)
+{
+	return busy_close((struct tcp_pcb **)arg, pcb);	/* the client didn't hang up in time */
+}
+
+static void busy_err(void *arg, err_t err)
+{
+	(void)err;
+	*(struct tcp_pcb **)arg = NULL;	/* lwIP has already freed the pcb */
+}
+
+/* Returns ERR_OK if the client is being told; anything else makes lwIP reset the connection. */
+static err_t ssh_server_reject_busy(ssh_server_t *st, struct tcp_pcb *pcb)
+{
+	uint8_t msg[sizeof(SSH_PROTO_ID_STR) - 1 + 4 + 1 + 13 + sizeof(SSH_BUSY_DESCRIPTION) + 12];
+	size_t id_len = sizeof(SSH_PROTO_ID_STR) - 1;
+	struct tcp_pcb **slot = NULL;
+	size_t len;
+
+	for (int i = 0; i < SSH_BUSY_MAX_PENDING && !slot; i++) {
+		if (!st->busy[i])
+			slot = &st->busy[i];
+	}
+	if (!slot)
+		return ERR_MEM;
+
+	memcpy(msg, SSH_PROTO_ID_STR, id_len);
+	len = build_disconnect_packet(msg + id_len, sizeof(msg) - id_len,
+				SSH_DISCONNECT_TOO_MANY_CONNECTIONS, SSH_BUSY_DESCRIPTION);
+	if (!len || tcp_write(pcb, msg, (u16_t)(id_len + len), TCP_WRITE_FLAG_COPY) != ERR_OK)
+		return ERR_MEM;
+
+	*slot = pcb;
+	tcp_arg(pcb, slot);
+	tcp_recv(pcb, busy_recv);
+	tcp_err(pcb, busy_err);
+	tcp_poll(pcb, busy_poll, SSH_BUSY_POLL_TIME);
+	tcp_output(pcb);
+	return ERR_OK;
+}
+
+
 static err_t ssh_server_accept(void *arg, struct tcp_pcb *pcb, err_t err)
 {
 	ssh_server_t *st = (ssh_server_t*)arg;
@@ -581,7 +698,8 @@ static err_t ssh_server_accept(void *arg, struct tcp_pcb *pcb, err_t err)
 
 	if (st->cstate != CS_NONE) {
 		LOG_MSG(LOG_ERR, "SSH connection rejected: too many connections");
-		return ERR_MEM;
+		/* Tell the client why, if there's room to; otherwise lwIP resets the connection. */
+		return ssh_server_reject_busy(st, pcb);
 	}
 
 	if (!(ssh = wolfSSH_new(st->ssh_ctx))) {
@@ -841,8 +959,7 @@ static bool ssh_server_open(ssh_server_t *st) {
 	}
 
 	wolfSSH_CTX_SetBanner(ctx, st->banner);
-	wolfSSH_CTX_SetSshProtoIdStr(ctx, "SSH-2.0-picoSSH wolfSSHv"
-                                    LIBWOLFSSH_VERSION_STRING "\r\n");
+	wolfSSH_CTX_SetSshProtoIdStr(ctx, SSH_PROTO_ID_STR);
 	wolfSSH_SetUserAuth(ctx, user_auth_cb);
 #if 0
 	wolfSSH_SetUserAuthResult(ctx, user_auth_result_cb);
@@ -910,6 +1027,12 @@ static err_t ssh_server_close(void *arg) {
 
 	if (st->client) {
 		err = ssh_close_client_connection(st);
+	}
+
+	/* Refused connections still being told so point into st: close them now. */
+	for (int i = 0; i < SSH_BUSY_MAX_PENDING; i++) {
+		if (st->busy[i])
+			busy_close(&st->busy[i], st->busy[i]);
 	}
 
 	if (st->listen) {
