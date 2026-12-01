@@ -234,6 +234,36 @@ static err_t ssh_close_client_connection(ssh_server_t *st)
 }
 
 
+/* Move channel data that wolfSSH has received into rb_in (channel 0) or discard it (other
+   channels), as far as rb_in has room. Reading lets wolfSSH reopen the window for the client.
+   Returns the number of bytes added to rb_in. */
+static size_t ssh_drain_channel(ssh_server_t *st, word32 channel_id)
+{
+	uint8_t tmp[64];
+	size_t added = 0;
+	int res;
+
+	do {
+		word32 len = sizeof(tmp);
+
+		if (channel_id == 0) {
+			size_t space = ssh_ringbuffer_free(&st->rb_in);
+			if (space < len)
+				len = space;
+			if (len < 1)
+				break;
+		}
+		res = wolfSSH_ChannelIdRead(st->ssh, channel_id, tmp, len);
+		if (res > 0 && channel_id == 0) {
+			ssh_ringbuffer_add(&st->rb_in, tmp, res, false);
+			added += (size_t)res;
+		}
+	} while (res > 0);
+
+	return added;
+}
+
+
 static err_t ssh_process_input(ssh_server_t *st)
 {
 	int res, rc;
@@ -244,9 +274,10 @@ static err_t ssh_process_input(ssh_server_t *st)
 	if (res < 0) {
 		rc = wolfSSH_get_error(st->ssh);
 		if (rc == WS_CHAN_RXD) {
-			if (channel_id != 0)
+			if (channel_id != 0) {
 				LOG_MSG(LOG_DEBUG,"Data waiting for channel: %u", channel_id);
-
+				ssh_drain_channel(st, channel_id);
+			}
 		}
 		else if (rc == WS_CHANNEL_CLOSED) {
 			LOG_MSG(LOG_DEBUG, "Channel closed: %d", channel_id);
@@ -256,9 +287,7 @@ static err_t ssh_process_input(ssh_server_t *st)
 			LOG_MSG(LOG_INFO, "SSH connection re-keying");
 			return ERR_OK;
 		}
-		else if (rc == WS_WANT_READ || rc == WS_WANT_WRITE) {
-			return ERR_OK;
-		} else {
+		else if (rc != WS_WANT_READ && rc != WS_WANT_WRITE) {
 			LOG_MSG(LOG_NOTICE, "SSH unkown error: %d", rc);
 			return ssh_close_client_connection(st);
 		}
@@ -271,25 +300,13 @@ static err_t ssh_process_input(ssh_server_t *st)
 				return ssh_close_client_connection(st);
 			}
 		}
-		return ERR_OK;
 	}
 
-
-	do {
-		uint8_t tmp[64];
-
-		if (channel_id != 0 || ssh_ringbuffer_free(&st->rb_in) >= sizeof(tmp)) {
-			res = wolfSSH_ChannelIdRead(st->ssh, channel_id, tmp, sizeof(tmp));
-			if (res > 0) {
-				if (channel_id == 0)
-					ssh_ringbuffer_add(&st->rb_in, tmp, res, false);
-			}
-		} else {
-			res = 0;
-		}
-	} while (res > 0);
-
-	if (ssh_ringbuffer_used(&st->rb_in) > 0) {
+	/* Drain channel 0 on every pass, not only when this pass received new data: if rb_in
+	   was full when the data arrived, wolfSSH still holds it, and the client won't send
+	   more (no new data, no WS_CHAN_RXD) until it is read. The poll callback brings us
+	   back here once the application has made room in rb_in. */
+	if (ssh_drain_channel(st, 0) > 0) {
 		if (st->cstate == CS_CONNECT && chars_available_callback) {
 			chars_available_callback(chars_available_param);
 		}
