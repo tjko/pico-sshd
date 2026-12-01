@@ -55,7 +55,7 @@ typedef struct ssh_server_pkey_t {
 
 /* SSH Server Instance */
 typedef struct ssh_server_t {
-	struct tcp_pcb *listen;            /* lwIP listenig socket */
+	struct tcp_pcb *listen;            /* lwIP listening socket */
 	struct tcp_pcb *client;            /* lwIP client connection socket */
 	ssh_connection_state_t cstate;     /* Current client connection state */
 	WOLFSSH_CTX *ssh_ctx;              /* SSH server context */
@@ -66,7 +66,7 @@ typedef struct ssh_server_t {
 	char login[MAX_LOGIN_LENGTH + 1];  /* Currently logged in user */
 	uint8_t auth_tries;                /* Count of failed authentication attempts */
 
-	/* Configuration options... set before calling ssg_server_start() */
+	/* Configuration options... set before calling ssh_server_start() */
 	uint16_t port;             /* Listen port (default tcp/22) */
 	const char *banner;        /* Login banner string to display when connection starts. */
 	ssh_server_pkey_t pkeys[MAX_SERVER_PKEYS];  /* server private key(s) */

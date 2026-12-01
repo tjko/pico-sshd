@@ -94,21 +94,21 @@ include_directories(libs/pico-sshd/wolfssl)
 
 ### Simple SSH Server (no authentication) as STDIO device
 
-To add "ssh" support to a Pico W project, that allows accessing the unit over netrowk using SSH client, just like from Serial or USB (CDC) connection.
+To add "ssh" support to a Pico W project, that allows accessing the unit over network using SSH client, just like from Serial or USB (CDC) connection.
 
 ```
 #include <pico-sshd.h>
 ...
 <initialize networking>
 ...
-ssh_server_t *sshserver = ssh_server_init(4096, 8192); // input and output buffer sizes
+ssh_server_t *sshserver = ssh_server_new(4096, 8192); // input and output buffer sizes
 if (!sshserver)
-    panic("out of memory);
+    panic("out of memory");
 
 // add server private key (DER format)
 ssh_server_add_priv_key(sshserver, WOLFSSH_FORMAT_ASN1, privkey, privkey_size);
 
-ssherver->auth_enabled = false;
+sshserver->auth_enabled = false;
 ssh_server_start(sshserver, true);  // parameter tells whether to enable stdio driver or not... */
 
 ```
@@ -133,15 +133,15 @@ char* admin_pw_hash = "$6$caRtcnraEpbI48d3$YizNnV2hIwqZ/Gu4jh9ebV/DXCRhCzvUM2E0y
 uint8_t* jonn_pkey = { 0x10, ... };
 
 ssh_user_auth_entry_t users[] = {
-	{ WOFLSSH_USERAUTH_PASSWORD, "admin", admin_pw_hash, strlen(admin_pw_hash) },
+	{ WOLFSSH_USERAUTH_PASSWORD, "admin", admin_pw_hash, strlen(admin_pw_hash) },
         { WOLFSSH_USERAUTH_PUBLICKEY, "john", john_pkey, john_pkey_length },
 	{ 0, NULL, NULL, 0 }
 };
 
 
-ssh_server_t *sshserver = ssh_server_init(4096, 8192);
+ssh_server_t *sshserver = ssh_server_new(4096, 8192);
 if (!sshserver)
-    panic("out of memory);
+    panic("out of memory");
 
 sshserver->port = 8000;
 sshserver->auth_cb_ctx = (void*)users;
@@ -219,9 +219,9 @@ ssh_server_start(sshserver, true);
 ```
 
 
-### Usage withouth SDTIO
+### Usage without STDIO
 
-SSH server can alternatively be used withouth stdio, by setting stdio parameter to _false_:
+SSH server can alternatively be used without stdio, by setting stdio parameter to _false_:
 
 ```
 ssh_server_start(sshserver, false);
@@ -231,7 +231,7 @@ ssh_server_start(sshserver, false);
 
 Received data is stored in the _rb_in_ ringbuffer.
 
-Ringbuffer can be read charcter by character using _ssh_ringbuffer_read_char()_ function:
+Ringbuffer can be read character by character using _ssh_ringbuffer_read_char()_ function:
 ```
 ...
 int in;
@@ -243,7 +243,7 @@ while ((in = ssh_ringbuffer_read_char(&sshserver->rb_in)) >= 0) {
 
 Alternatively larger blocks can be read from ring buffer using _ssh_ringbuffer_read()_ function:
 ```
-size_t bytes_waiting = ssh_ringbuffer_size(&sshserver->rb_in);
+size_t bytes_waiting = ssh_ringbuffer_used(&sshserver->rb_in);
 if (bytes_waiting > 0) {
   ssh_ringbuffer_read(&sshserver->rb_in, buffer, bytes_waiting);  // make sure buffer is large enough...
 }
@@ -257,13 +257,13 @@ Data added to ringbuffer _rb_out_, will be transmitted to the client.
 Data can be added to ringbuffer either one character at the time using _ssh_ringbuffer_add_char()_ function:
 ```
 for (int i = 0; i < strlen(buf); i++) {
-	ssh_ringbuffer_add_char(&sshserver->rb_out, buf[i], true);  // Last argument controls wheter to overwrite in case ringbuffer fills up...
+	ssh_ringbuffer_add_char(&sshserver->rb_out, buf[i], true);  // Last argument controls whether to overwrite in case ringbuffer fills up...
 }
 ```
 
 Or larger blocks can be sent uainf _ssh_ringbuffer_add()_ function:
 ```
-// add data to ringbuffer withouth overwriting data if buffer woud fill up (overwrite parameter set to false)
+// add data to ringbuffer without overwriting data if buffer would fill up (overwrite parameter set to false)
 int err = ssh_ringbuffer_add(&sshserver->rb_out, buf, buffer_len, false);
 if (err != 0) {
    // buffer would fill up
