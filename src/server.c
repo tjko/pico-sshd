@@ -382,10 +382,12 @@ static int ssh_server_flush_buffer(ssh_server_t *st)
 	while ((waiting = ssh_ringbuffer_used(&st->rb_out)) > 0) {
 		size_t len = ssh_ringbuffer_peek(&st->rb_out, &rbuf, waiting);
 		if (len > 0) {
+			/* Sends at most one packet (limited by the client's window and maximum
+			   packet size): may take less than len. */
 			int res = wolfSSH_ChannelIdSend(st->ssh, channel_id, rbuf, len);
-			if (res != len)
+			if (res <= 0)
 				break;
-			ssh_ringbuffer_read(&st->rb_out, NULL, len);
+			ssh_ringbuffer_read(&st->rb_out, NULL, (size_t)res);
 			wcount++;
 		} else {
 			break;
