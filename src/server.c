@@ -520,7 +520,7 @@ static int receive_cb(WOLFSSH* ssh, void* buf, word32 buf_len, void *ctx)
 		return WS_CBIO_ERR_GENERAL;
 
 	if ((size = ssh_ringbuffer_used(&st->rb_tcp_in)) < 1)
-		return WS_WANT_READ;
+		return WS_CBIO_ERR_WANT_READ;
 
 	if (size > buf_len)
 		size = buf_len;
@@ -533,21 +533,36 @@ static int receive_cb(WOLFSSH* ssh, void* buf, word32 buf_len, void *ctx)
 static int send_cb(WOLFSSH* ssh, void* buf, word32 buf_len, void *ctx)
 {
 	struct ssh_server_t *st = ctx;
+	word32 len;
 	err_t err;
 
 
 	if (!ctx)
 		return WS_CBIO_ERR_GENERAL;
+	if (!st->client)
+		return WS_CBIO_ERR_CONN_CLOSE;
 
 	if (buf_len < 1)
 		return 0;
 
-	err = tcp_write(st->client, buf, buf_len, TCP_WRITE_FLAG_COPY);
+	/* Queue only what fits: wolfSSH handles partial sends and calls again with the rest.
+	   A packet larger than the free send space would otherwise never be accepted. */
+	len = tcp_sndbuf(st->client);
+	if (len > buf_len)
+		len = buf_len;
+	if (len > 0xffff)
+		len = 0xffff;
+	if (len < 1)
+		return WS_CBIO_ERR_WANT_WRITE;
+
+	err = tcp_write(st->client, buf, (u16_t)len, TCP_WRITE_FLAG_COPY);
+	if (err == ERR_MEM)
+		return WS_CBIO_ERR_WANT_WRITE;	/* send queue full: retried on the next poll */
 	if (err != ERR_OK)
-		return WS_WANT_WRITE;
+		return WS_CBIO_ERR_GENERAL;
 	tcp_output(st->client);
 
-	return buf_len;
+	return (int)len;
 }
 
 
