@@ -44,10 +44,14 @@ extern "C"
 #define WOLFSSL_RPIPICO
 #define WOLFSSH_SMALL_STACK
 #define WOLFSSH_KEYGEN
-#define WOLFSSH_ALLOW_USERAUTH_NONE
+/* Uncomment if want to support unauthenticated connections */
+//#define WOLFSSH_ALLOW_USERAUTH_NONE
+#define WOLFSSH_TERM
+#define NO_TERMIOS
 
 #if __GNUC__ >= 15
 #define WOLFSSL_HAVE_MLKEM
+#define WOLFSSL_MLKEM_DYNAMIC_KEYS
 #define WOLFSSL_WC_MLKEM
 #define WOLFSSL_NO_MAKE_KEY
 #define WOLFSSL_SHAKE128
