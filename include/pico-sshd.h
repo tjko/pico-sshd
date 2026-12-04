@@ -61,6 +61,7 @@ typedef struct ssh_server_t {
 	WOLFSSH_CTX *ssh_ctx;              /* SSH server context */
 	WOLFSSH* ssh;                      /* SSH (client) connection context */
 	ssh_ringbuffer_t rb_tcp_in;        /* TCP (encrypted) input buffer */
+	struct pbuf *rx_pending;           /* Received TCP data that didn't fit in rb_tcp_in yet */
 	ssh_ringbuffer_t rb_in;            /* Decrypted input buffer */
 	ssh_ringbuffer_t rb_out;           /* Unencrypted output buffer */
 	char login[MAX_LOGIN_LENGTH + 1];  /* Currently logged in user */
