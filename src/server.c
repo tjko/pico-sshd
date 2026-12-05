@@ -223,6 +223,10 @@ static err_t ssh_close_client_connection(ssh_server_t *st)
 		err = close_client_connection(st->client);
 		st->client = NULL;
 	}
+	if (st->rx_pending) {
+		pbuf_free(st->rx_pending);
+		st->rx_pending = NULL;
+	}
 	if (st->ssh) {
 		wolfSSH_free(st->ssh);
 		st->ssh = NULL;
@@ -299,10 +303,41 @@ static err_t ssh_process_input(ssh_server_t *st)
 }
 
 
+/* Move received data waiting in rx_pending into rb_tcp_in, as much as fits, and open the
+   TCP window by that much. */
+static void ssh_rx_pull(ssh_server_t *st)
+{
+	struct pbuf *p;
+	size_t moved = 0;
+
+	while ((p = st->rx_pending) != NULL) {
+		size_t n = ssh_ringbuffer_free(&st->rb_tcp_in);
+		if (p->len == 0) {
+			/* empty pbuf in the chain: unlink and free it */
+			st->rx_pending = p->next;
+			p->next = NULL;
+			pbuf_free(p);
+			continue;
+		}
+		if (n == 0)
+			break;
+		if (n > p->len)
+			n = p->len;
+		ssh_ringbuffer_add(&st->rb_tcp_in, p->payload, n, false);
+		st->rx_pending = pbuf_free_header(p, (u16_t)n);
+		moved += n;
+	}
+	while (moved > 0 && st->client) {
+		u16_t n = (u16_t)(moved > 0xffff ? 0xffff : moved);
+		tcp_recved(st->client, n);
+		moved -= n;
+	}
+}
+
+
 static err_t ssh_server_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
 {
 	ssh_server_t *st = (ssh_server_t*)arg;
-	struct pbuf *buf;
 	size_t len;
 
 
@@ -320,40 +355,16 @@ static err_t ssh_server_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err
 		return err;
 	}
 
-	/* Take the whole pbuf chain or none of it. If it doesn't fit, returning ERR_MEM makes
-	   lwIP hold on to the data and deliver it again later, once the buffer has drained. */
-	len = p->tot_len;
-	if (len > st->rb_tcp_in.size) {
-		/* Can never fit (rxbuf_size smaller than one TCP segment): refusing it would stall
-		   the connection forever, so drop the connection instead. */
-		LOG_MSG(LOG_ERR, "ssh_server_recv: received %u bytes, more than the input buffer (%u)",
-			len, st->rb_tcp_in.size);
-		pbuf_free(p);
-		return (ssh_close_client_connection(st) == ERR_ABRT ? ERR_ABRT : ERR_OK);
-	}
-	/* Make room by feeding what is already buffered to wolfSSH, as long as that helps. */
-	while (st->cstate == CS_CONNECT && len > ssh_ringbuffer_free(&st->rb_tcp_in)) {
-		size_t used = ssh_ringbuffer_used(&st->rb_tcp_in);
-		if (ssh_process_input(st) == ERR_ABRT) {
-			/* The connection was aborted: lwIP needs ERR_ABRT, and the pbuf is ours. */
-			pbuf_free(p);
-			return ERR_ABRT;
-		}
-		if (ssh_ringbuffer_used(&st->rb_tcp_in) >= used)
-			break;
-	}
-	if (st->client != pcb) {
-		/* ssh_process_input() closed the connection (gracefully: lwIP takes care of the
-		   pcb). */
-		pbuf_free(p);
-		return ERR_OK;
-	}
-	if (len > ssh_ringbuffer_free(&st->rb_tcp_in))
-		return ERR_MEM;
-	for (buf = p; buf; buf = buf->next)
-		ssh_ringbuffer_add(&st->rb_tcp_in, buf->payload, buf->len, false);
-	tcp_recved(pcb, len);
-	pbuf_free(p);
+	/* Take all of it: what doesn't fit in rb_tcp_in now waits in rx_pending, and moves to
+	   rb_tcp_in as wolfSSH reads (receive_cb()). The TCP window is opened only for what has
+	   moved, so rx_pending never holds more than one TCP window (TCP_WND). lwIP can
+	   hand over more than one segment at once (out-of-order segments that the new one
+	   completes), so the chain can be longer than rb_tcp_in. */
+	if (st->rx_pending)
+		pbuf_cat(st->rx_pending, p);
+	else
+		st->rx_pending = p;
+	ssh_rx_pull(st);
 
 	if ((len = ssh_ringbuffer_used(&st->rb_tcp_in)) > 0) {
 		if (st->cstate == CS_CONNECT)
@@ -521,6 +532,7 @@ static int receive_cb(WOLFSSH* ssh, void* buf, word32 buf_len, void *ctx)
 	if (!ctx)
 		return WS_CBIO_ERR_GENERAL;
 
+	ssh_rx_pull(st);
 	if ((size = ssh_ringbuffer_used(&st->rb_tcp_in)) < 1)
 		return WS_CBIO_ERR_WANT_READ;
 
