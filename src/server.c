@@ -47,6 +47,9 @@ extern char *sha512_crypt (const char *key, const char *salt);
 #ifndef SSH_EOF_IDLE_POLLS
 #define SSH_EOF_IDLE_POLLS 2
 #endif
+#if SSH_EOF_IDLE_POLLS < 1 || SSH_EOF_IDLE_POLLS > 255
+#error "SSH_EOF_IDLE_POLLS must be 1 .. 255"
+#endif
 
 #define LOG_MAX_MSG_LEN 256
 
@@ -281,7 +284,10 @@ static err_t ssh_process_input(ssh_server_t *st)
 
 	res = wolfSSH_worker(st->ssh, &channel_id);
 	if (res < 0) {
-		rc = wolfSSH_get_error(st->ssh);
+		/* The worker returns the event (WS_CHAN_RXD, WS_EXTDATA, WS_EOF) even when its flush
+		   of queued output then hit a full send buffer, which leaves WS_WANT_WRITE in
+		   wolfSSH_get_error(). Only WS_FATAL_ERROR needs the error code. */
+		rc = (res == WS_FATAL_ERROR) ? wolfSSH_get_error(st->ssh) : res;
 		if (rc == WS_CHAN_RXD) {
 			if (channel_id != 0) {
 				LOG_MSG(LOG_DEBUG,"Data waiting for channel: %u", channel_id);
@@ -293,8 +299,9 @@ static err_t ssh_process_input(ssh_server_t *st)
 			return ERR_OK;
 		}
 		else if (rc == WS_REKEYING) {
+			/* Data that arrived with the rekey is drained below; the window credit for it
+			   is held back by wolfSSH until the new keys are in use. */
 			LOG_MSG(LOG_INFO, "SSH connection re-keying");
-			return ERR_OK;
 		}
 		else if (rc == WS_EOF) {
 			/* No more input from the client. Not an error: what it sent before is still
@@ -492,9 +499,14 @@ static err_t ssh_server_poll(void *arg, struct tcp_pcb *pcb)
 		   input it read. */
 		if (!ssh_eof_done(st)) {
 			st->eof_idle_polls = 0;
-		} else if (++st->eof_idle_polls >= SSH_EOF_IDLE_POLLS) {
+		} else if (st->eof_idle_polls >= SSH_EOF_IDLE_POLLS) {
 			LOG_MSG(LOG_NOTICE, "SSH client sent EOF and the session is idle: closing");
 			return (ssh_close_client_connection(st) == ERR_ABRT ? ERR_ABRT : ERR_OK);
+		} else {
+			/* A pass that moved input or output reset the counter (drain, flush) and
+			   ends here at 1, so the close comes only after SSH_EOF_IDLE_POLLS more
+			   polls with nothing to do. */
+			st->eof_idle_polls++;
 		}
 	}
 
