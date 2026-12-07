@@ -50,7 +50,7 @@ extern char *sha512_crypt (const char *key, const char *salt);
 #if SSH_EOF_IDLE_POLLS < 1 || SSH_EOF_IDLE_POLLS > 255
 #error "SSH_EOF_IDLE_POLLS must be 1 .. 255"
 #endif
-/* Refused (busy) connections are closed after this many coarse TCP ticks (500 ms each) if the
+/* Refused (busy) connections are reset after this many coarse TCP ticks (500 ms each) if the
    client hasn't hung up after reading the message. */
 #define SSH_BUSY_POLL_TIME 4
 #define SSH_PROTO_ID_STR "SSH-2.0-picoSSH wolfSSHv" LIBWOLFSSH_VERSION_STRING "\r\n"
@@ -567,7 +567,8 @@ static void ssh_server_err(void *arg, err_t err)
 
 /* Refusing a connection while the server is busy: instead of a bare TCP reset, send our
    version string and an unencrypted SSH_MSG_DISCONNECT ("too many connections"), which SSH
-   clients show to the user, then close once the client hangs up. This runs in the accept
+   clients show to the user, then close once the client hangs up (or reset the connection if it
+   doesn't, see busy_poll()). This runs in the accept
    callback, and anyone who can reach the port can trigger it, so it uses no heap and keeps at
    most SSH_BUSY_MAX_PENDING such connections open. */
 
@@ -633,9 +634,22 @@ static err_t busy_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err
 	return ERR_OK;
 }
 
+/* The client didn't hang up in time: reset the connection. A graceful close here would leave
+   the pcb in FIN_WAIT until the client closes too (or for TCP_FIN_WAIT_TIMEOUT, 20 s, or longer
+   if it doesn't acknowledge), no longer counted in busy[], so a client that keeps connecting
+   could fill lwIP's pcb table and keep everyone out. Any client that reads the message has
+   hung up by now. */
 static err_t busy_poll(void *arg, struct tcp_pcb *pcb)
 {
-	return busy_close((struct tcp_pcb **)arg, pcb);	/* the client didn't hang up in time */
+	struct tcp_pcb **slot = (struct tcp_pcb **)arg;
+
+	*slot = NULL;
+	tcp_arg(pcb, NULL);
+	tcp_recv(pcb, NULL);
+	tcp_err(pcb, NULL);
+	tcp_poll(pcb, NULL, 0);
+	tcp_abort(pcb);
+	return ERR_ABRT;
 }
 
 static void busy_err(void *arg, err_t err)
