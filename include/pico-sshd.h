@@ -66,6 +66,7 @@ typedef struct ssh_server_t {
 	ssh_ringbuffer_t rb_out;           /* Unencrypted output buffer */
 	char login[MAX_LOGIN_LENGTH + 1];  /* Currently logged in user */
 	uint8_t auth_tries;                /* Count of failed authentication attempts */
+	uint8_t eof_idle_polls;            /* Idle polls since the client's EOF */
 
 	/* Configuration options... set before calling ssh_server_start() */
 	uint16_t port;             /* Listen port (default tcp/22) */
