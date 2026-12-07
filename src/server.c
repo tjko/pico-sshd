@@ -368,6 +368,9 @@ static void ssh_rx_pull(ssh_server_t *st)
 }
 
 
+static err_t ssh_server_login_step(ssh_server_t *st, struct tcp_pcb *pcb);
+
+
 static err_t ssh_server_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
 {
 	ssh_server_t *st = (ssh_server_t*)arg;
@@ -402,6 +405,8 @@ static err_t ssh_server_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err
 	if ((len = ssh_ringbuffer_used(&st->rb_tcp_in)) > 0) {
 		if (st->cstate == CS_CONNECT)
 			return ssh_process_input(st);
+		if (st->cstate == CS_ACCEPT)
+			return ssh_server_login_step(st, pcb);
 	}
 
 	return ERR_OK;
@@ -460,31 +465,52 @@ static bool ssh_eof_done(ssh_server_t *st)
 
 
 
+/* One step of the SSH handshake and authentication. Called when input arrives (recv) and
+   from the poll callback, so a login doesn't wait for the 500 ms poll between steps. Returns
+   ERR_ABRT if the connection had to be aborted: lwIP must not touch the pcb again. */
+static err_t ssh_server_login_step(ssh_server_t *st, struct tcp_pcb *pcb)
+{
+	int res, err;
+
+	if ((res = wolfSSH_accept(st->ssh)) == WS_SUCCESS) {
+		LOG_MSG(LOG_DEBUG, "wolfSSH_accept(): ok");
+		st->cstate = CS_CONNECT;
+		strncpy(st->login, wolfSSH_GetUsername(st->ssh), sizeof(st->login) - 1);
+		st->login[sizeof(st->login) - 1] = 0;
+		ssh_ringbuffer_add(&st->rb_out, connected_text, strlen(connected_text), true);
+
+		/* The client often sends its channel requests right behind the last
+		   authentication packet: handle what has already arrived, and send the
+		   greeting, without waiting for the next poll. */
+		if (ssh_ringbuffer_used(&st->rb_tcp_in) > 0) {
+			if (ssh_process_input(st) == ERR_ABRT)
+				return ERR_ABRT;
+		}
+		if (st->client == pcb)
+			ssh_server_flush_buffer(st);
+		return ERR_OK;
+	}
+
+	err = wolfSSH_get_error(st->ssh);
+	if (err == WS_WANT_READ || err == WS_WANT_WRITE)
+		return ERR_OK;
+	if (err == WS_USER_AUTH_E) {
+		LOG_MSG(LOG_NOTICE, "SSH connection rejected from %s:%u",
+			ip4addr_ntoa(&pcb->remote_ip), pcb->remote_port);
+	} else {
+		LOG_MSG(LOG_INFO, "wolfSSH_accept(): failed: %d (%d)", err, res);
+	}
+	/* ERR_ABRT if the connection had to be aborted: lwIP must not touch it again. */
+	return ssh_close_client_connection(st);
+}
+
+
 static err_t ssh_server_poll(void *arg, struct tcp_pcb *pcb)
 {
 	ssh_server_t *st = (ssh_server_t*)arg;
-	int res, err;
 
 	if (st->cstate == CS_ACCEPT) {
-		if ((res = wolfSSH_accept(st->ssh)) == WS_SUCCESS) {
-			LOG_MSG(LOG_DEBUG, "wolfSSH_accept(): ok");
-			st->cstate = CS_CONNECT;
-			strncpy(st->login, wolfSSH_GetUsername(st->ssh), sizeof(st->login) - 1);
-			st->login[sizeof(st->login) - 1] = 0;
-			ssh_ringbuffer_add(&st->rb_out, connected_text, strlen(connected_text), true);
-		} else {
-			err = wolfSSH_get_error(st->ssh);
-			if (err == WS_WANT_READ || err == WS_WANT_WRITE)
-				return ERR_OK;
-			if (err == WS_USER_AUTH_E) {
-				LOG_MSG(LOG_NOTICE, "SSH connection rejected from %s:%u",
-					ip4addr_ntoa(&pcb->remote_ip), pcb->remote_port);
-			} else {
-				LOG_MSG(LOG_INFO, "wolfSSH_accept(): failed: %d (%d)", err, res);
-			}
-			/* ERR_ABRT if the connection had to be aborted: lwIP must not touch it again. */
-			return ssh_close_client_connection(st);
-		}
+		return ssh_server_login_step(st, pcb);
 	}
 	else if (st->cstate == CS_CONNECT) {
 		if (ssh_process_input(st) == ERR_ABRT)
