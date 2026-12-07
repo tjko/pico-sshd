@@ -295,7 +295,15 @@ static err_t ssh_process_input(ssh_server_t *st)
 			}
 		}
 		else if (rc == WS_CHANNEL_CLOSED) {
-			LOG_MSG(LOG_DEBUG, "Channel closed: %d", channel_id);
+			/* wolfSSH has removed the channel the client closed, and doesn't say which one
+			   it was. Without the session channel there is nothing more to do: the client
+			   may keep the TCP connection open, so end the session here, or it would hold
+			   the connection slot until TCP gives up. */
+			if (!wolfSSH_ChannelFind(st->ssh, 0, WS_CHANNEL_ID_SELF)) {
+				LOG_MSG(LOG_NOTICE, "SSH client closed the session channel");
+				return ssh_close_client_connection(st);
+			}
+			LOG_MSG(LOG_DEBUG, "Channel closed");
 			return ERR_OK;
 		}
 		else if (rc == WS_REKEYING) {
