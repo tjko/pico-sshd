@@ -55,7 +55,6 @@ extern char *sha512_crypt (const char *key, const char *salt);
 #define SSH_BUSY_POLL_TIME 4
 #define SSH_PROTO_ID_STR "SSH-2.0-picoSSH wolfSSHv" LIBWOLFSSH_VERSION_STRING "\r\n"
 #define SSH_MSG_DISCONNECT_ID 1                   /* RFC 4253 section 11.1 */
-#define SSH_DISCONNECT_TOO_MANY_CONNECTIONS 4
 #define SSH_BUSY_DESCRIPTION "Too many connections, try again later"
 
 #define LOG_MAX_MSG_LEN 256
@@ -675,7 +674,7 @@ static err_t ssh_server_reject_busy(ssh_server_t *st, struct tcp_pcb *pcb)
 
 	memcpy(msg, SSH_PROTO_ID_STR, id_len);
 	len = build_disconnect_packet(msg + id_len, sizeof(msg) - id_len,
-				SSH_DISCONNECT_TOO_MANY_CONNECTIONS, SSH_BUSY_DESCRIPTION);
+				WOLFSSH_DISCONNECT_TOO_MANY_CONNECTIONS, SSH_BUSY_DESCRIPTION);
 	if (!len || tcp_write(pcb, msg, (u16_t)(id_len + len), TCP_WRITE_FLAG_COPY) != ERR_OK)
 		return ERR_MEM;
 
